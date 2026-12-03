@@ -87,9 +87,21 @@ func dmUnitPath(muuid string) string {
 }
 
 // dmUnitContent 生成开机自动重建 dm-linear 映射并挂载的 systemd unit。
-// 幂等：dm 已存在则跳过创建；挂载点已挂则跳过挂载。
+// 幂等：dm 已存在则跳过创建；挂载点已挂则跳过挂载（但要补 trimacl，见下）。
 // 之所以在 unit 里一并挂载：飞牛自己的开机挂载时序不可控，由我们保证
 // /volN 就绪，飞牛存储服务看到挂载好的设备即可正常认领。
+//
+// ⚠ 挂载参数必须与接管时的 wantOpts 一致（含 trimacl）：
+// 早期版本这里写死 `rw,noatime,space_cache=v2`，接管当场正常、**重启后**由本 unit
+// 重挂就丢了 trimacl —— 卷能读写，但 system.trim_acl xattr 读不到（Operation not
+// supported），飞牛「应用 → 访问权限」把该卷的授权一律显示为「文件权限被删除」。
+// 真机 2026-12-04 在 /vol2、/vol4 复现（两块盘正是本 unit 挂的；/vol6 由飞牛原生挂载
+// 因而带 trimacl，表现正常）。
+//
+// 三分支全部覆盖：
+//  1. 未挂载 → 带 trimacl 挂，失败再降级（保证开机不断服务）；
+//  2. 已挂载（飞牛抢先挂了）→ remount 补 trimacl；
+//  3. trimafs2 未加载 → 先 modprobe，否则带 trimacl 必失败。
 func dmUnitContent(mdDev, muuid, mountPoint string) string {
 	return fmt.Sprintf(`[Unit]
 Description=fn-syno-adopt dm-linear wrapper for %[1]s (Synology direct btrfs)
@@ -99,7 +111,7 @@ After=local-fs.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/sh -c 'dmsetup info %[2]s >/dev/null 2>&1 || { s=$(blockdev --getsize %[1]s); echo "0 $s linear %[1]s 0" | dmsetup create %[2]s; }'
-ExecStartPost=/bin/sh -c 'mountpoint -q %[3]s || mount -o rw,noatime,space_cache=v2 /dev/mapper/%[2]s %[3]s'
+ExecStartPost=/bin/sh -c 'modprobe trimafs2 2>/dev/null; if mountpoint -q %[3]s; then mount -o remount,trimacl %[3]s 2>/dev/null || true; else mount -o rw,noatime,trimacl,space_cache=v2 /dev/mapper/%[2]s %[3]s || mount -o rw,noatime,space_cache=v2 /dev/mapper/%[2]s %[3]s; fi'
 
 [Install]
 WantedBy=multi-user.target
